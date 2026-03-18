@@ -44,14 +44,110 @@ fn read_object(hash: &str) -> Result<(String, Vec<u8>), Error> {
 
 }
 
+fn cmd_add(file_name: &str) -> Result<(), Error> {
+    let content = fs::read(file_name)?;
+    let file_hash = write_object("blob", &content)?;
+    let index_path = format!("{}/index", JIY_DIR);
+    let index_content = fs::read_to_string(&index_path).unwrap_or_default();
+    let mut lines: Vec<String> = index_content.lines().map(String::from).collect();
+    let mut found = false;
+    for line in lines.iter_mut() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() == 2 && parts[1] == file_name {
+            *line = format!("{} {}", file_hash, file_name);
+            found = true;
+        }
+    }
+    if !found {
+        lines.push(format!("{} {}", file_hash, file_name));
+    }
+
+    fs::write(&index_path, lines.join("\n"))?;
+
+    Ok(())
+}
+
+fn cmd_commit(message: &str) -> Result<(), Error> {
+    let index_path = format!("{}/index", JIY_DIR);
+    let index_content = fs::read_to_string(&index_path)?;
+    let tree_content = write_object("tree", index_content.as_bytes())?;
+    let head_path = format!("{}/HEAD", JIY_DIR);
+    let head_content = fs::read_to_string(&head_path)?;
+    let parent_hash = if head_content.starts_with("ref: ") {
+        let ref_path = head_content[5..].trim();
+        let ref_full_path = format!("{}/{}", JIY_DIR, ref_path);
+        if let Ok(ref_content) = fs::read_to_string(&ref_full_path) {
+            Some(ref_content.trim().to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let commit_content = match parent_hash {
+        Some(hash) => format!("tree {}\nparent {}\n\n{}", tree_content, hash, message),
+        None => format!("tree {}\n\n{}", tree_content, message),
+    };
+    let commit_hash = write_object("commit", commit_content.as_bytes())?;
+    fs::write(format!("{}/refs/heads/master", JIY_DIR), commit_hash)?;
+    Ok(())
+}
+
+fn log() -> Result<(), Error> {
+    let curr_branch = format!("{}/refs/heads/master", JIY_DIR);
+    let latest_commit = fs::read_to_string(curr_branch)?;
+    let mut current_hash = latest_commit.trim().to_string();
+    loop {
+        let (header, content) = read_object(&current_hash)?;
+        if !header.starts_with("commit ") {
+            break;
+        }
+        let content_str = String::from_utf8_lossy(&content);
+        println!("commit {}", current_hash);
+        println!("{}", content_str);
+        println!();
+        println!("-------------");
+        let mut next_parent = None;
+        for line in content_str.lines() {
+            if line.starts_with("parent ") {
+                next_parent = Some(line[7..].to_string());
+                break;
+            }
+        }
+        match next_parent {
+            Some(hash) => current_hash = hash,
+            None => break,
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Error> {
     let args: Vec<String> = args().collect();
     if args.len() < 2 {
         eprintln!("No command provided for jiy");
         return Ok(())
     }
+
     match args[1].as_str() {
         "init" => cmd_init()?,
+        "add" => {
+            if args.len() < 3 {
+                eprintln!("No file specified for jiy add");
+                return Ok(());
+            }
+            for file in &args[2..] {
+                cmd_add(file)?;
+            }
+        },
+        "commit" => {
+            if args.len() < 4 || args[2] != "-m" {
+                eprintln!("No message specified for jiy commit");
+                return Ok(());
+            }
+            cmd_commit(&args[3])?
+        },
+        "log" => log()?,
         _ => eprintln!("Invalid jiy command."),
     }
     Ok(())
