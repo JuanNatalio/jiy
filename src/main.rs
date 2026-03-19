@@ -93,7 +93,7 @@ fn cmd_commit(message: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn log() -> Result<(), Error> {
+fn cmd_log() -> Result<(), Error> {
     let curr_branch = format!("{}/refs/heads/master", JIY_DIR);
     let latest_commit = fs::read_to_string(curr_branch)?;
     let mut current_hash = latest_commit.trim().to_string();
@@ -122,6 +122,71 @@ fn log() -> Result<(), Error> {
     Ok(())
 }
 
+fn cmd_status() -> Result<(), Error> {
+    let index_path = format!("{}/index", JIY_DIR);
+    let index_content = fs::read_to_string(&index_path)?;
+    let head_path = format!("{}/refs/heads/master", JIY_DIR);
+    let head_content = fs::read_to_string(&head_path)?;
+    let (_, commit_content) = read_object(&head_content.trim())?;
+    let content_str = String::from_utf8_lossy(&commit_content);
+    let mut tree_hash = None;
+    for line in content_str.lines() {
+        if line.starts_with("tree ") {
+            tree_hash = Some(line[5..].to_string());
+             break;
+        }
+    }
+    let (_, tree_content) = read_object(&tree_hash.unwrap())?;
+    let committed_index = String::from_utf8_lossy(&tree_content);
+
+    let mut tracked_files = Vec::new();
+    for line in index_content.lines() {
+        tracked_files.push((line[0..40].to_string(), line[41..].to_string()));
+    }
+
+    let working_dir_files = fs::read_dir(".")?;
+    for entry in working_dir_files {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name().into_string().unwrap();
+        if file_name == ".jiy" {
+            continue;
+        }
+        let content = fs::read(&file_name)?;
+        let file_hash = write_object("blob", &content)?;
+
+        for line in index_content.lines() {
+            let parts = line.split_whitespace().collect::<Vec<&str>>();
+            if parts.len() == 2 && parts[1] == file_name {
+                if parts[0] != file_hash {
+                    println!("Unstaged: {}", file_name);
+                }
+            }
+        }
+
+        if !tracked_files.iter().any(|(_, f)| f == &file_name) {
+            println!("Untracked: {}", file_name);
+        }
+    }
+
+       for (index_hash, index_file) in &tracked_files {
+            let committed = committed_index.lines().find(|l| l[41..] == *index_file);
+            match committed {
+                Some(line) => {
+                    if &line[0..40] != index_hash {
+                        println!("Staged: {}", index_file);
+                    }
+                }
+                None => {
+                    println!("Staged: (new file): {}", index_file);
+                }
+            }
+        }
+    Ok(())
+}
+
 fn main() -> Result<(), Error> {
     let args: Vec<String> = args().collect();
     if args.len() < 2 {
@@ -147,7 +212,8 @@ fn main() -> Result<(), Error> {
             }
             cmd_commit(&args[3])?
         },
-        "log" => log()?,
+        "log" => cmd_log()?,
+        "status" => cmd_status()?,
         _ => eprintln!("Invalid jiy command."),
     }
     Ok(())
