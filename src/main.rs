@@ -8,6 +8,56 @@ use flate2::Compression;
 
 const JIY_DIR: &str = ".jiy";
 
+struct Commit {
+    tree: String,
+    parent: Option<String>,
+    message: String,
+}
+
+fn parse_commit(hash: &str ) -> Result<Commit, Error> {
+    let (header, content) = read_object(hash)?;
+    if !header.starts_with("commit ") {
+        return Err(Error::new(std::io::ErrorKind::InvalidData, "Not a commit object"));
+    }
+    let content_str = String::from_utf8_lossy(&content);
+    let mut tree = None;
+    let mut parent = None;
+    let mut message = String::new();
+    for line in content_str.lines() {
+        if line.starts_with("tree ") {
+            tree = Some(line[5..].to_string());
+        } else if line.starts_with("parent ") {
+            parent = Some(line[7..].to_string());
+        } else if line.is_empty() {
+            message = content_str.splitn(2, "\n\n").nth(1).unwrap_or("").to_string();
+            break;
+        }
+    }
+    Ok(Commit { tree: tree.ok_or_else(|| Error::new(std::io::ErrorKind::InvalidData, "Missing tree in commit"))?, parent, message })
+}
+
+fn hash_object(obj_type: &str, content: &[u8]) -> String {
+    let header = format!("{} {}\0", obj_type, content.len());
+    let data = [header.as_bytes(), content].concat();
+    let hex_hash = hex::encode(Sha1::digest(&data));
+    hex_hash
+}
+
+fn get_head_commit() -> Result<Option<String>, Error> {
+    let head_path = format!("{}/HEAD", JIY_DIR);
+    let head_content = fs::read_to_string(&head_path)?;
+    let trimmed = head_content.trim();
+    if trimmed.starts_with("ref: ") {
+        let ref_path = format!("{}/{}", JIY_DIR, &trimmed[5..]);
+        match fs::read_to_string(&ref_path) {
+            Ok(hash) => Ok(Some(hash.trim().to_string())),
+            Err(_) => Ok(None),
+        } 
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
+
 fn cmd_init() -> Result<(), Error> {
     fs::create_dir_all(format!("{}/objects", JIY_DIR))?;
     fs::create_dir_all(format!("{}/refs/heads", JIY_DIR))?;
@@ -71,20 +121,8 @@ fn cmd_commit(message: &str) -> Result<(), Error> {
     let index_path = format!("{}/index", JIY_DIR);
     let index_content = fs::read_to_string(&index_path)?;
     let tree_content = write_object("tree", index_content.as_bytes())?;
-    let head_path = format!("{}/HEAD", JIY_DIR);
-    let head_content = fs::read_to_string(&head_path)?;
-    let parent_hash = if head_content.starts_with("ref: ") {
-        let ref_path = head_content[5..].trim();
-        let ref_full_path = format!("{}/{}", JIY_DIR, ref_path);
-        if let Ok(ref_content) = fs::read_to_string(&ref_full_path) {
-            Some(ref_content.trim().to_string())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let commit_content = match parent_hash {
+    let head_content = get_head_commit()?;
+    let commit_content = match head_content {
         Some(hash) => format!("tree {}\nparent {}\n\n{}", tree_content, hash, message),
         None => format!("tree {}\n\n{}", tree_content, message),
     };
@@ -98,23 +136,18 @@ fn cmd_log() -> Result<(), Error> {
     let latest_commit = fs::read_to_string(curr_branch)?;
     let mut current_hash = latest_commit.trim().to_string();
     loop {
-        let (header, content) = read_object(&current_hash)?;
-        if !header.starts_with("commit ") {
-            break;
-        }
-        let content_str = String::from_utf8_lossy(&content);
+        let commit = parse_commit(&current_hash)?;
+      
         println!("commit {}", current_hash);
-        println!("{}", content_str);
+        println!("tree {}", commit.tree);
+        if let Some(ref parent) = commit.parent {
+            println!("parent {}", parent);
+        }
+        println!("message {}", commit.message);
         println!();
         println!("-------------");
-        let mut next_parent = None;
-        for line in content_str.lines() {
-            if line.starts_with("parent ") {
-                next_parent = Some(line[7..].to_string());
-                break;
-            }
-        }
-        match next_parent {
+        
+        match commit.parent {
             Some(hash) => current_hash = hash,
             None => break,
         }
@@ -124,20 +157,15 @@ fn cmd_log() -> Result<(), Error> {
 
 fn cmd_status() -> Result<(), Error> {
     let index_path = format!("{}/index", JIY_DIR);
-    let index_content = fs::read_to_string(&index_path)?;
-    let head_path = format!("{}/refs/heads/master", JIY_DIR);
-    let head_content = fs::read_to_string(&head_path)?;
-    let (_, commit_content) = read_object(&head_content.trim())?;
-    let content_str = String::from_utf8_lossy(&commit_content);
-    let mut tree_hash = None;
-    for line in content_str.lines() {
-        if line.starts_with("tree ") {
-            tree_hash = Some(line[5..].to_string());
-             break;
-        }
-    }
-    let (_, tree_content) = read_object(&tree_hash.unwrap())?;
-    let committed_index = String::from_utf8_lossy(&tree_content);
+    let index_content = fs::read_to_string(&index_path).unwrap_or_default();
+
+    let committed_index = if let Some(head_hash) = get_head_commit()? {
+        let commit = parse_commit(&head_hash)?;
+        let (_, tree_content) = read_object(&commit.tree)?;
+        String::from_utf8_lossy(&tree_content).to_string()
+    } else {
+        String::new()
+    };
 
     let mut tracked_files = Vec::new();
     for line in index_content.lines() {
@@ -155,7 +183,7 @@ fn cmd_status() -> Result<(), Error> {
             continue;
         }
         let content = fs::read(&file_name)?;
-        let file_hash = write_object("blob", &content)?;
+        let file_hash = hash_object("blob", &content);
 
         for line in index_content.lines() {
             let parts = line.split_whitespace().collect::<Vec<&str>>();
@@ -187,6 +215,52 @@ fn cmd_status() -> Result<(), Error> {
     Ok(())
 }
 
+fn cmd_push(dst_path: &str) -> Result<(), Error> {
+    let curr_branch = format!("{}/refs/heads/master", JIY_DIR);
+    let latest_commit = fs::read_to_string(curr_branch)?;
+    let mut object_hashes = Vec::new();
+    let mut current_hash = latest_commit.trim().to_string();
+    while !current_hash.is_empty() {
+        let dst_commit = format!("{}/objects/{}/{}", dst_path, &current_hash[0..2], &current_hash[2..]);
+        if std::path::Path::new(&dst_commit).exists() {
+            break;
+    }       
+        object_hashes.push(current_hash.clone());
+
+        let commit = parse_commit(&current_hash)?;
+
+        object_hashes.push(commit.tree.clone());
+        let (_, tree_content) = read_object(&commit.tree)?;
+        let tree_str = String::from_utf8_lossy(&tree_content);
+        for line in tree_str.lines() {
+            let blob_hash = &line[0..40];
+            object_hashes.push(blob_hash.to_string());
+        }
+        
+        match commit.parent {
+            Some(hash) => current_hash = hash,
+            None => break,
+        }
+    }
+    for hash in &object_hashes {
+        let src = format!("{}/objects/{}/{}", JIY_DIR, &hash[0..2], &hash[2..]);
+        let dst = format!("{}/objects/{}/{}", dst_path, &hash[0..2], &hash[2..]);
+        if !std::path::Path::new(&dst).exists() {
+            fs::create_dir_all(format!("{}/objects/{}", dst_path, &hash[0..2]))?;
+            println!("Copying {} to {}", src, dst);
+            fs::copy(src, dst)?;
+        }
+        
+    }
+
+    let remote_ref = format!("{}/refs/heads/master", dst_path);
+    fs::create_dir_all(format!("{}/refs/heads", dst_path))?;
+    fs::write(&remote_ref, latest_commit.trim())?;
+
+    println!("Pushed to {}", dst_path);
+    Ok(())
+}
+
 fn main() -> Result<(), Error> {
     let args: Vec<String> = args().collect();
     if args.len() < 2 {
@@ -214,6 +288,13 @@ fn main() -> Result<(), Error> {
         },
         "log" => cmd_log()?,
         "status" => cmd_status()?,
+        "push" => {
+            if args.len() < 3 {
+                eprintln!("No destination specified for jiy push");
+                return Ok(());
+            }
+            cmd_push(&args[2])?
+        },
         _ => eprintln!("Invalid jiy command."),
     }
     Ok(())
