@@ -1,4 +1,4 @@
-use std::fs::{self};
+use std::fs::{self, DirEntry};
 use std::io::{Error, Read, Write};
 use std::env::args;
 use sha1::{Sha1, Digest};
@@ -57,6 +57,24 @@ fn get_head_commit() -> Result<Option<String>, Error> {
         Ok(Some(trimmed.to_string()))
     }
 }
+
+fn walk_dir(path: &str) -> Result<Vec<DirEntry>, Error> {
+    let mut dir_entries = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".jiy" || name == "target" || name == ".git" {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            dir_entries.extend(walk_dir(&entry.path().to_string_lossy())?);
+        } else {
+            dir_entries.push(entry);
+        }
+    }
+    Ok(dir_entries)
+}
+
 
 fn cmd_init() -> Result<(), Error> {
     fs::create_dir_all(format!("{}/objects", JIY_DIR))?;
@@ -156,6 +174,7 @@ fn cmd_log() -> Result<(), Error> {
 }
 
 fn cmd_status() -> Result<(), Error> {
+    walk_dir(".")?;
     let index_path = format!("{}/index", JIY_DIR);
     let index_content = fs::read_to_string(&index_path).unwrap_or_default();
 
@@ -167,52 +186,60 @@ fn cmd_status() -> Result<(), Error> {
         String::new()
     };
 
+    let working_dir_files = walk_dir(".")?;
     let mut tracked_files = Vec::new();
-    for line in index_content.lines() {
-        tracked_files.push((line[0..40].to_string(), line[41..].to_string()));
-    }
-
-    let working_dir_files = fs::read_dir(".")?;
-    for entry in working_dir_files {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            continue;
-        }
-        let file_name = entry.file_name().into_string().unwrap();
-        if file_name == ".jiy" {
-            continue;
-        }
-        let content = fs::read(&file_name)?;
-        let file_hash = hash_object("blob", &content);
-
         for line in index_content.lines() {
-            let parts = line.split_whitespace().collect::<Vec<&str>>();
-            if parts.len() == 2 && parts[1] == file_name {
-                if parts[0] != file_hash {
-                    println!("Unstaged: {}", file_name);
-                }
-            }
+            tracked_files.push((line[0..40].to_string(), line[41..].to_string()));
         }
 
-        if !tracked_files.iter().any(|(_, f)| f == &file_name) {
-            println!("Untracked: {}", file_name);
-        }
-    }
+    if !committed_index.is_empty() {
+        for entry in working_dir_files {
+            let full_path = entry.path().to_string_lossy().to_string();
+            let stripped_path = full_path.strip_prefix("./").unwrap_or(&full_path).to_string();
+            let content = fs::read(&stripped_path)?;
+            let file_hash = hash_object("blob", &content);
 
-       for (index_hash, index_file) in &tracked_files {
-            let committed = committed_index.lines().find(|l| l[41..] == *index_file);
-            match committed {
-                Some(line) => {
-                    if &line[0..40] != index_hash {
-                        println!("Staged: {}", index_file);
+            for line in index_content.lines() {
+                let parts = line.split_whitespace().collect::<Vec<&str>>();
+                if parts.len() == 2 && parts[1] == stripped_path {
+                    if parts[0] != file_hash {
+                        println!("Unstaged: {}", stripped_path);
                     }
                 }
-                None => {
-                    println!("Staged: (new file): {}", index_file);
-                }
+            }
+
+            if !tracked_files.iter().any(|(_, f)| f == &stripped_path) {
+                println!("Untracked: {}", stripped_path);
             }
         }
-    Ok(())
+
+        for (index_hash, index_file) in &tracked_files {
+                let committed = committed_index.lines().find(|l| l[41..] == *index_file);
+                match committed {
+                    Some(line) => {
+                        if &line[0..40] != index_hash {
+                            println!("Staged: {}", index_file);
+                        }
+                    }
+                    None => {
+                        println!("Staged: (new file): {}", index_file);
+                    }
+                }
+            }
+        Ok(())
+    } else {
+        for entry in working_dir_files {
+            let full_path = entry.path().to_string_lossy().to_string();
+            let stripped_path = full_path.strip_prefix("./").unwrap_or(&full_path).to_string();
+            if !tracked_files.iter().any(|(_, f)| f == &stripped_path) {
+                println!("Untracked: {}", stripped_path);
+            }
+        }
+          for (_, index_file) in &tracked_files {
+                println!("Staged: (new file): {}", index_file);
+            }
+        Ok(())
+    }
 }
 
 fn cmd_push(dst_path: &str) -> Result<(), Error> {
